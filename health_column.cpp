@@ -10,6 +10,7 @@
 #include <string_view>
 
 HAILSTONE_PLUGIN
+HAILSTONE_PLUGIN_IMGUI
 
 namespace {
 
@@ -159,7 +160,7 @@ void draw_column(ImDrawList& draw, const Layout& layout, double x, double y, dou
         } else {
             draw.AddRectFilled(box.min, box.max, packed(mix(top, bottom, 0.5)));
         }
-        draw.AddRect(box.min, box.max, packed(mix(layout.outline, tint, 0.32)), 0, 0, 1);
+        draw.AddRect(box.min, box.max, packed(mix(layout.outline, tint, 0.32)));
         draw.PopClipRect();
     }
 }
@@ -227,7 +228,8 @@ int version(void*, const HailstoneArgs*, HailstoneOut* out) {
 
 } // namespace
 
-static_assert(IMGUI_VERSION_NUM == 19190, "Use the client's pinned Dear ImGui v1.91.9");
+static_assert(IMGUI_VERSION_NUM == 19300, "Use the client's pinned Dear ImGui v1.93.0");
+static_assert(HAILSTONE_PLUGIN_ABI == 4, "Review the client's ImGui context before changing ABI");
 
 bool register_retained_draw();
 bool register_frame_quads();

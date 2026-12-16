@@ -1,10 +1,10 @@
 hailstone-addon 1
 name ui-pack-native
 kind plugin
-version 0.1.0-preview.2
-min_client 0.7.1-beta
-description Native window artwork and idle extended target rendering for Hailstone UI Pack
+version 0.1.0-preview.3
+min_client 0.7.3-beta
+description Optional native drawing callbacks for legacy Hailstone UI Pack skins
 caps ui
 required_tlos none
 suggested_tlos none
-package windows-x64 47912 ee5cc1ff37b2441c9655b0781cb3be7fe0c28fdcfe0f631916435eb64a80d19c ui-pack-native-0.1.0-preview.2-windows-x64.zip
+package windows-x64 192716 d66f6c9b673e08d78899337447dba9328eed223f050dc66027cddd1e8f4c0a42 https://github.com/fryguy503/hailstone-ui-pack-native/releases/download/v0.1.0-preview.3/ui-pack-native-0.1.0-preview.3-windows-x64.zip

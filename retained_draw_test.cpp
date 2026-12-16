@@ -81,7 +81,7 @@ void reference_row(ImDrawList& draw, ImVec2 min, ImVec2 max, Color tint, bool gr
     draw.PushClipRect(min, max, true);
     if (gradient) draw.AddRectFilledMultiColor(min, max, pack(top), pack(top), pack(bottom), pack(bottom));
     else draw.AddRectFilled(min, max, pack(mix(top, bottom, 0.5)));
-    draw.AddRect(min, max, pack(mix(outline, tint, 0.32)), 0, 0, 1);
+    draw.AddRect(min, max, pack(mix(outline, tint, 0.32)));
     draw.PopClipRect();
 }
 
@@ -147,7 +147,7 @@ bool operator==(const Marker& a, const Marker& b) {
     return a.vertices == b.vertices && a.indices == b.indices;
 }
 
-constexpr ImTextureID kAtlas = 73, kImage = 947, kSecondImage = 922;
+constexpr ImTextureID kImage = 947, kSecondImage = 922;
 
 void probe(ImDrawList& list, ImTextureID texture) {
     list.PushClipRect({0, 0}, {0, 0}, true);
@@ -226,12 +226,23 @@ void check_retained() {
     probe(next, kSecondImage);
     probe(next, kImage);
     const int clips = next._ClipRectStack.Size;
-    const std::size_t textures = static_cast<std::size_t>(next._TextureIdStack.Size);
+    const int textures = next._TextureStack.Size;
     const Marker destination = marker(next);
     check_bool(invoke(end_replay, {token}), true);
-    if (next._ClipRectStack.Size != clips || static_cast<std::size_t>(next._TextureIdStack.Size) != textures)
+    if (next._ClipRectStack.Size != clips || next._TextureStack.Size != textures)
         fail("Replay leaked a clip or texture scope");
     compare_replay(next, source, split, destination, original_verts, original_indices);
+
+    auto* page = ImGui::GetIO().Fonts->TexData;
+    bool live_page = false;
+    for (const ImDrawCmd& cmd : next.CmdBuffer)
+        if (cmd.IdxOffset + cmd.ElemCount > static_cast<unsigned>(destination.indices) &&
+            cmd.TexRef._TexData == page) live_page = true;
+    if (!live_page) fail("Replay flattened the live font texture reference");
+    // A rebuilt page can reuse its address before a new frame starts.
+    ++page->UniqueID;
+    check_bool(invoke(begin_replay, {token}), false);
+    --page->UniqueID;
 
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.3f);
     check_bool(invoke(begin_replay, {token}), false);
@@ -292,9 +303,9 @@ void check_frame_batch() {
     probe(list, kImage);
     const Marker native_start = marker(list);
     const int clip_count = list._ClipRectStack.Size;
-    const int texture_count = list._TextureIdStack.Size;
+    const int texture_count = list._TextureStack.Size;
     check_bool(invoke(end_frame_quads, finish), true);
-    if (list._ClipRectStack.Size != clip_count || list._TextureIdStack.Size != texture_count)
+    if (list._ClipRectStack.Size != clip_count || list._TextureStack.Size != texture_count)
         fail("Native frame leaked a clip or texture scope");
     const Marker reference_start = marker(list);
     const ImU32 tint = pack({.25, .5, .75, .5});
@@ -312,8 +323,8 @@ void check_index_limit(bool allow_offsets) {
     ImGui::NewFrame();
     scene_window();
     ImDrawList& list = *ImGui::GetWindowDrawList();
-    if (allow_offsets) list.Flags |= ImDrawListFlags_AllowVtxOffset;
-    else list.Flags &= ~ImDrawListFlags_AllowVtxOffset;
+    if (allow_offsets) list.Flags |= ImDrawFlags_UseVtxOffset;
+    else list.Flags &= ~ImDrawFlags_UseVtxOffset;
     check_bool(invoke(begin_capture), true);
     reference_scene(list);
     const auto token = invoke(end_capture);
@@ -352,7 +363,17 @@ int main() {
     const auto set_host = std::bit_cast<void (*)(const PluginHostApi*)>(
         GetProcAddress(dll, "hailstone_plugin_set_host"));
     const auto initialize = std::bit_cast<void (*)()>(GetProcAddress(dll, "InitializePlugin"));
-    if (!set_host || !initialize) fail("Missing SDK exports");
+    const auto abi = std::bit_cast<uint32_t (*)()>(GetProcAddress(dll, "hailstone_plugin_abi"));
+    using Compatible = int (*)(uint32_t, size_t, size_t, size_t, size_t, size_t);
+    const auto compatible = std::bit_cast<Compatible>(GetProcAddress(dll, "hailstone_plugin_imgui_compatible"));
+    if (!set_host || !initialize || !abi || !compatible) fail("Missing SDK exports");
+    if (abi() != HAILSTONE_PLUGIN_ABI ||
+        !compatible(IMGUI_VERSION_NUM, sizeof(ImGuiIO), sizeof(ImGuiStyle), sizeof(ImDrawVert),
+                    sizeof(ImDrawIdx), sizeof(ImWchar)) ||
+        compatible(19190, sizeof(ImGuiIO), sizeof(ImGuiStyle), sizeof(ImDrawVert),
+                   sizeof(ImDrawIdx), sizeof(ImWchar)) ||
+        compatible(IMGUI_VERSION_NUM, sizeof(ImGuiIO), sizeof(ImGuiStyle), sizeof(ImDrawVert),
+                   sizeof(ImDrawIdx) + 1, sizeof(ImWchar))) fail("Wrong ImGui compatibility handshake");
 
     PluginHostApi api{};
     api.abi = HAILSTONE_PLUGIN_ABI;
@@ -407,8 +428,7 @@ int main() {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.DisplaySize = {800, 600};
-    io.Fonts->Build();
-    io.Fonts->SetTexID(kAtlas);
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     ImGui::GetStyle().Alpha = .61f;
     ImGui::NewFrame();
     scene_window();

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -32,50 +31,19 @@ struct ScopedContext {
 };
 
 struct AtlasKey {
-    ImFontAtlas* atlas = nullptr;
-    ImTextureID texture{};
-    std::uint64_t metadata = 0;
+    ImTextureData* page = nullptr;
+    int generation = 0;
+    int width = 0, height = 0;
+    int discarded_rects = 0, discarded_bakes = 0;
     bool operator==(const AtlasKey&) const = default;
 };
 
-AtlasKey font_atlas_key(ImGuiContext* context, ImFontAtlas* atlas) {
-    struct Sample {
-        ImGuiContext* context = nullptr;
-        int frame = -1;
-        AtlasKey key;
-    };
-    static Sample sample;
-    if (sample.context == context && sample.frame == context->FrameCount && sample.key.atlas == atlas &&
-        sample.key.texture == atlas->TexID) return sample.key;
-
-    // The atlas is locked during the frame. Compare the live descriptor and metadata, never dereference a saved
-    // font after a rebuild. The Lua caller also invalidates plans on a known pack or font change.
-    std::uint64_t fingerprint = 14695981039346656037ull;
-    const auto add = [&fingerprint](std::uint64_t value) {
-        fingerprint = (fingerprint ^ value) * 1099511628211ull;
-    };
-    add(static_cast<unsigned>(atlas->TexWidth));
-    add(static_cast<unsigned>(atlas->TexHeight));
-    add(std::bit_cast<std::uint32_t>(atlas->TexUvWhitePixel.x));
-    add(std::bit_cast<std::uint32_t>(atlas->TexUvWhitePixel.y));
-    add(static_cast<unsigned>(atlas->Fonts.Size));
-    for (const ImFont* font : atlas->Fonts) {
-        add(reinterpret_cast<std::uintptr_t>(font));
-        add(reinterpret_cast<std::uintptr_t>(font->Glyphs.Data));
-        add(static_cast<unsigned>(font->Glyphs.Size));
-        add(std::bit_cast<std::uint32_t>(font->FontSize));
-    }
-    for (const ImFontConfig& config : atlas->Sources) {
-        add(reinterpret_cast<std::uintptr_t>(config.FontData));
-        add(static_cast<unsigned>(config.FontDataSize));
-        add(std::bit_cast<std::uint32_t>(config.SizePixels));
-        for (char c : config.Name) {
-            if (c == '\0') break;
-            add(static_cast<unsigned char>(c));
-        }
-    }
-    sample = {context, context->FrameCount, {atlas, atlas->TexID, fingerprint}};
-    return sample.key;
+AtlasKey font_atlas_key(const ImFontAtlas& atlas) {
+    // Glyphs can be evicted and the atlas can grow within a single draw.
+    // Check the live page each time, before using any stored UVs.
+    auto* page = atlas.TexData;
+    return {page, page->UniqueID, page->Width, page->Height,
+            atlas.Builder->RectsDiscardedCount, atlas.Builder->BakedDiscardedCount};
 }
 
 struct WindowKey {
@@ -89,7 +57,7 @@ struct WindowKey {
     AtlasKey atlas;
     ImFont* font;
     float font_size, alpha, disabled_alpha, curve_tolerance, circle_error;
-    ImDrawListFlags draw_flags;
+    ImDrawFlags draw_flags;
     bool operator==(const WindowKey&) const = default;
 };
 
@@ -101,8 +69,8 @@ struct Cursor {
 ImGuiContext* active_context() {
     auto* context = static_cast<ImGuiContext*>(host->imgui_context(host->host));
     if (!context || !context->WithinFrameScope || !context->CurrentWindow ||
-        context->CurrentWindow->IsFallbackWindow || !context->Font || !context->Font->ContainerAtlas ||
-        !context->Font->ContainerAtlas->IsBuilt()) return nullptr;
+        context->CurrentWindow->IsFallbackWindow || !context->Font || !context->Font->OwnerAtlas ||
+        !context->Font->OwnerAtlas->TexData || !context->Font->OwnerAtlas->Builder) return nullptr;
     return context;
 }
 
@@ -118,9 +86,9 @@ bool read_cursor(ImGuiContext* context, Cursor& cursor) {
     const WindowKey key{context, context->CurrentWindow->ID, draw, context->CurrentWindowStack.Size,
                         {pos.x, pos.y, size.x, size.y}, {low.x, low.y, high.x, high.y},
                         {ImGui::GetScrollX(), ImGui::GetScrollY()},
-                        font_atlas_key(context, context->Font->ContainerAtlas),
+                        font_atlas_key(*context->Font->OwnerAtlas),
                         ImGui::GetFont(), ImGui::GetFontSize(), style.Alpha, style.DisabledAlpha,
-                        style.CurveTessellationTol, style.CircleTessellationMaxError, draw->Flags};
+                        style.CurveTessellationMaxError, style.CircleTessellationMaxError, draw->Flags};
     if (!finite_clip(key.window) || !finite_clip(key.clip)) return false;
     cursor = {key, context->FrameCount, draw->IdxBuffer.Size, draw->VtxBuffer.Size, draw->CmdBuffer.Size};
     return true;
@@ -212,9 +180,13 @@ bool snapshot(const Cursor& begin, const Cursor& end, Plan& plan) {
             greatest = std::max(greatest, static_cast<unsigned>(absolute));
         }
         if (least != static_cast<unsigned>(next_vertex)) return false;
-        const ImTextureID texture = cmd.GetTexID();
         std::size_t asset = kMaxTextures;
-        if (texture != begin.window.atlas.texture) {
+        // The atlas may have no GPU texture ID until the renderer uploads it.
+        // Only plain texture IDs can be matched to live Lua image probes.
+        if (cmd.TexRef._TexData) {
+            if (cmd.TexRef._TexData != begin.window.atlas.page) return false;
+        } else {
+            const ImTextureID texture = cmd.TexRef._TexID;
             const auto found = std::ranges::find(plan.textures, texture);
             asset = static_cast<std::size_t>(found - plan.textures.begin());
             if (found == plan.textures.end()) {
@@ -253,7 +225,7 @@ bool read_probe_textures(const Cursor& begin, const Cursor& end, LiveTextures& t
         // The scope must contain only the exact zero-area DrawImage quads emitted by the Lua producer.
         if (cmd.ClipRect.x < cmd.ClipRect.z && cmd.ClipRect.y < cmd.ClipRect.w) return false;
         if (!finite_clip({cmd.ClipRect.x, cmd.ClipRect.y, cmd.ClipRect.z, cmd.ClipRect.w}) ||
-            (last - first) % 6 != 0 || !cmd.GetTexID()) return false;
+            (last - first) % 6 != 0 || cmd.TexRef._TexData || !cmd.TexRef._TexID) return false;
         const int quads = (last - first) / 6;
         for (int quad = 0; quad < quads; ++quad, base += 4) {
             constexpr unsigned topology[] = {0, 1, 2, 0, 2, 3};
@@ -264,7 +236,7 @@ bool read_probe_textures(const Cursor& begin, const Cursor& end, LiveTextures& t
             const ImVec2 pos = list.VtxBuffer[base].pos;
             for (int i = 1; i < 4; ++i)
                 if (list.VtxBuffer[base + i].pos.x != pos.x || list.VtxBuffer[base + i].pos.y != pos.y) return false;
-            textures[count++] = cmd.GetTexID();
+            textures[count++] = cmd.TexRef._TexID;
         }
         return true;
     });
@@ -287,16 +259,16 @@ bool replay_fits(const ImDrawList& draw, int vertex_count, int index_count) {
     if (draw.VtxBuffer.Size > std::numeric_limits<int>::max() - vertex_count ||
         draw.IdxBuffer.Size > std::numeric_limits<int>::max() - index_count) return false;
     if constexpr (sizeof(ImDrawIdx) == 2) {
-        if ((draw.Flags & ImDrawListFlags_AllowVtxOffset) == 0)
+        if ((draw.Flags & ImDrawFlags_UseVtxOffset) == 0)
             return draw.VtxBuffer.Size <= 65536 - vertex_count;
     }
     return true;
 }
 
-void replay(ImDrawList& draw, const Plan& plan, ImTextureID font_atlas, const LiveTextures& live) {
+void replay(ImDrawList& draw, const Plan& plan, ImTextureRef font_atlas, const LiveTextures& live) {
     for (const Batch& batch : plan.batches) {
         draw.PushClipRect({batch.clip[0], batch.clip[1]}, {batch.clip[2], batch.clip[3]}, false);
-        draw.PushTextureID(batch.asset == kMaxTextures ? font_atlas : live[batch.asset]);
+        draw.PushTexture(batch.asset == kMaxTextures ? font_atlas : ImTextureRef(live[batch.asset]));
         draw.PrimReserve(batch.index_count, batch.vertex_count);
         const auto base = static_cast<unsigned>(draw.VtxBuffer.Size - batch.vertex_count) -
                           draw.CmdBuffer.back().VtxOffset;
@@ -306,7 +278,7 @@ void replay(ImDrawList& draw, const Plan& plan, ImTextureID font_atlas, const Li
             const auto& v = plan.verts[batch.vertex + i];
             draw.PrimWriteVtx(v.pos, v.uv, v.col);
         }
-        draw.PopTextureID();
+        draw.PopTexture();
         draw.PopClipRect();
     }
 }
@@ -404,7 +376,7 @@ bool finish_replay(const HailstoneArgs* args) {
     if (plan.id != id || plan.window != end.window || !validate_probes(task.begin, end, plan, live) ||
         !replay_fits(*end.window.draw, static_cast<int>(plan.verts.size()),
                      static_cast<int>(plan.indices.size()))) return false;
-    replay(*end.window.draw, plan, end.window.atlas.texture, live);
+    replay(*end.window.draw, plan, end.window.atlas.page->GetTexRef(), live);
     return true;
 }
 
