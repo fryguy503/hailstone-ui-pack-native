@@ -8,3 +8,5 @@ caps ui
 required_tlos none
 suggested_tlos none
 package windows-x64 192716 d66f6c9b673e08d78899337447dba9328eed223f050dc66027cddd1e8f4c0a42 https://github.com/fryguy503/hailstone-ui-pack-native/releases/download/v0.1.0-preview.3/ui-pack-native-0.1.0-preview.3-windows-x64.zip
+key 304092624873d6baba5d07ca03612060c302d8cf4bd2d0f3a84c95616c232a93
+signature b51983630277181354ca69ae5b1bdebe809bbe445a0f3146c759eb8d4b613bfd389e30213593bfee6d43288725455f05739ceae70ee9d78944411f307a57de03
